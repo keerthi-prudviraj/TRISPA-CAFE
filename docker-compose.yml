@@ -1,7 +1,7 @@
 services:
   app:
     build: .
-    image: trispa-cafe:v1
+    image: trispa-cafe:v3
     container_name: trispa-cafe
     ports:
       - "127.0.0.1:3000:3000"
