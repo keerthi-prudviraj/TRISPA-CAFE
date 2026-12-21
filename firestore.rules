@@ -1,0 +1,551 @@
+﻿rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapOwner() {
+      return isVerified() && request.auth.token.email.lower() == 'keerthiprudvi599@gmail.com';
+    }
+
+    function hasStaffDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/staffRoles/$(request.auth.uid));
+    }
+
+    function staffData() {
+      return get(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data;
+    }
+
+    function isOwner() {
+      return isBootstrapOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'owner');
+    }
+
+    function isBranchAdmin(branchId) {
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && staffData().branchId == branchId);
+    }
+
+    function isAnyStaffForBranch(branchId) {
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().branchId == branchId);
+    }
+
+    function isStaffRole(roleName) {
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == roleName);
+    }
+
+    function isAnyActiveStaff() {
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true);
+    }
+
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'fullName', 'email', 'loyaltyPoints', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'loyaltyPoints', 'preferredLanguage', 'acceptedTermsAt', 'deletionRequested', 'createdAt', 'updatedAt'])
+        && d.uid is string && d.uid.size() <= 128
+        && d.fullName is string && d.fullName.size() >= 1 && d.fullName.size() <= 120
+        && d.email is string && d.email.size() <= 180
+        && d.loyaltyPoints is number && d.loyaltyPoints >= 0 && d.loyaltyPoints <= 1000000
+        && d.preferredLanguage in ['en', 'te', 'hi']
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 24))
+        && (!('acceptedTermsAt' in d) || d.acceptedTermsAt is string)
+        && (!('deletionRequested' in d) || d.deletionRequested is bool)
+        && d.createdAt is string && d.updatedAt is string;
+    }
+
+    function isValidStaffRole(d) {
+      return d.keys().hasAll(['uid', 'email', 'name', 'role', 'branchId', 'active', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'name', 'mobile', 'role', 'branchId', 'station', 'shift', 'permissions', 'inviteId', 'active', 'updatedAt'])
+        && isValidId(d.uid)
+        && d.email is string && d.email.size() <= 180
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
+        && (!('mobile' in d) || (d.mobile is string && d.mobile.size() <= 24))
+        && d.role in ['owner', 'admin', 'kitchen', 'waiter', 'cashier']
+        && d.branchId is string && d.branchId.size() <= 64
+        && (!('station' in d) || (d.station is string && d.station.size() <= 64))
+        && (!('shift' in d) || d.shift in ['Morning', 'Evening', 'Full Day', 'Night'])
+        && (!('permissions' in d) || (d.permissions is list && d.permissions.size() <= 10))
+        && (!('inviteId' in d) || (d.inviteId is string && d.inviteId.size() <= 80))
+        && d.active is bool
+        && d.updatedAt is string;
+    }
+
+    function isValidStaffInvite(d) {
+      return d.keys().hasAll(['id', 'email', 'name', 'mobile', 'role', 'branchId', 'shift', 'permissions', 'active', 'invitedBy', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'email', 'name', 'mobile', 'role', 'branchId', 'shift', 'permissions', 'active', 'claimedByUid', 'invitedBy', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 180
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
+        && d.mobile is string && d.mobile.size() <= 24
+        && d.role in ['owner', 'admin', 'kitchen', 'waiter', 'cashier']
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.shift in ['Morning', 'Evening', 'Full Day', 'Night']
+        && d.permissions is list && d.permissions.size() <= 10
+        && d.active is bool
+        && (!('claimedByUid' in d) || (d.claimedByUid is string && d.claimedByUid.size() <= 128))
+        && d.invitedBy is string && d.invitedBy.size() <= 128
+        && d.createdAt is string && d.updatedAt is string;
+    }
+
+    function isValidAttendance(d) {
+      return d.keys().hasAll(['id', 'employeeKey', 'employeeEmail', 'employeeName', 'branchId', 'shift', 'date', 'status', 'checkInAt', 'recordedBy'])
+        && d.keys().hasOnly(['id', 'employeeKey', 'employeeUid', 'employeeEmail', 'employeeName', 'branchId', 'shift', 'date', 'status', 'checkInAt', 'checkOutAt', 'recordedBy'])
+        && isValidId(d.id)
+        && d.employeeKey is string && d.employeeKey.size() <= 128
+        && (!('employeeUid' in d) || (d.employeeUid is string && d.employeeUid.size() <= 128))
+        && d.employeeEmail is string && d.employeeEmail.size() <= 180
+        && d.employeeName is string && d.employeeName.size() >= 1 && d.employeeName.size() <= 120
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.shift in ['Morning', 'Evening', 'Full Day', 'Night']
+        && d.date is string && d.date.size() <= 20
+        && d.status in ['present', 'late', 'absent', 'half_day']
+        && d.checkInAt is string
+        && (!('checkOutAt' in d) || d.checkOutAt is string)
+        && d.recordedBy is string && d.recordedBy.size() <= 128;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['id', 'actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && d.keys().hasOnly(['id', 'actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'branchId', 'summary', 'createdAt'])
+        && isValidId(d.id)
+        && d.actorUid is string && d.actorUid.size() <= 128
+        && d.actorEmail is string && d.actorEmail.size() <= 180
+        && d.actorRole is string && d.actorRole.size() <= 40
+        && d.action is string && d.action.size() <= 80
+        && d.targetType is string && d.targetType.size() <= 60
+        && d.targetId is string && d.targetId.size() <= 128
+        && (!('branchId' in d) || (d.branchId is string && d.branchId.size() <= 64))
+        && d.summary is string && d.summary.size() <= 300
+        && d.createdAt is string;
+    }
+
+    function matchesActiveInvite(d) {
+      return isVerified()
+        && ('inviteId' in d)
+        && exists(/databases/$(database)/documents/staffInvites/$(d.inviteId))
+        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.active == true
+        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.email == request.auth.token.email.lower()
+        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.role == d.role
+        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.branchId == d.branchId;
+    }
+
+    function isValidBranch(d) {
+      return d.keys().hasAll(['id', 'name', 'city', 'address', 'phone', 'hours', 'taxRatePercent', 'active'])
+        && d.keys().hasOnly(['id', 'name', 'city', 'address', 'phone', 'hours', 'gstNumber', 'taxRatePercent', 'active'])
+        && isValidId(d.id)
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 120
+        && d.city is string && d.city.size() >= 2 && d.city.size() <= 80
+        && d.address is string && d.address.size() <= 300
+        && d.phone is string && d.phone.size() <= 24
+        && d.hours is string && d.hours.size() <= 120
+        && (!('gstNumber' in d) || (d.gstNumber is string && d.gstNumber.size() <= 40))
+        && d.taxRatePercent is number && d.taxRatePercent >= 0 && d.taxRatePercent <= 40
+        && d.active is bool;
+    }
+
+    function isValidTable(d) {
+      return d.keys().hasAll(['id', 'branchId', 'number', 'capacity', 'status', 'qrVersion', 'qrActive', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'number', 'capacity', 'status', 'qrVersion', 'qrActive', 'section', 'updatedAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.number is string && d.number.size() >= 1 && d.number.size() <= 20
+        && d.capacity is number && d.capacity >= 1 && d.capacity <= 30
+        && d.status in ['Available', 'Occupied', 'Order Placed', 'Preparing', 'Food Ready', 'Served', 'Bill Requested', 'Cleaning', 'Reserved', 'Inactive']
+        && d.qrVersion is number && d.qrVersion >= 1
+        && d.qrActive is bool
+        && (!('section' in d) || (d.section is string && d.section.size() <= 60))
+        && d.updatedAt is string;
+    }
+
+    function isValidCategory(d) {
+      return d.keys().hasAll(['id', 'name', 'sortOrder', 'station', 'active'])
+        && d.keys().hasOnly(['id', 'name', 'nameTe', 'nameHi', 'sortOrder', 'station', 'image', 'active'])
+        && isValidId(d.id)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 80
+        && (!('nameTe' in d) || (d.nameTe is string && d.nameTe.size() <= 120))
+        && (!('nameHi' in d) || (d.nameHi is string && d.nameHi.size() <= 120))
+        && d.sortOrder is number
+        && d.station is string && d.station.size() <= 64
+        && (!('image' in d) || (d.image is string && d.image.size() <= 300))
+        && d.active is bool;
+    }
+
+    function isValidProduct(d) {
+      return d.keys().hasAll(['id', 'name', 'categoryId', 'station', 'price', 'prepCost', 'prepTimeMins', 'available', 'isVeg'])
+        && d.keys().hasOnly(['id', 'name', 'nameTe', 'nameHi', 'description', 'categoryId', 'station', 'image', 'price', 'prepCost', 'prepTimeMins', 'available', 'isVeg', 'allergens', 'discountPercent', 'hsnCode', 'featured'])
+        && isValidId(d.id)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
+        && (!('nameTe' in d) || (d.nameTe is string && d.nameTe.size() <= 160))
+        && (!('nameHi' in d) || (d.nameHi is string && d.nameHi.size() <= 160))
+        && (!('description' in d) || (d.description is string && d.description.size() <= 500))
+        && d.categoryId is string && d.categoryId.size() <= 64
+        && d.station in ['Tea & Coffee', 'Tiffins', 'Chaat', 'Snacks', 'Fast Food', 'Cold Beverages', 'Desserts']
+        && (!('image' in d) || (d.image is string && d.image.size() <= 300))
+        && d.price is number && d.price >= 0 && d.price <= 50000
+        && d.prepCost is number && d.prepCost >= 0 && d.prepCost <= 50000
+        && d.prepTimeMins is number && d.prepTimeMins >= 1 && d.prepTimeMins <= 180
+        && d.available is bool
+        && d.isVeg is bool
+        && (!('allergens' in d) || (d.allergens is list && d.allergens.size() <= 10))
+        && (!('discountPercent' in d) || (d.discountPercent is number && d.discountPercent >= 0 && d.discountPercent <= 90))
+        && (!('hsnCode' in d) || (d.hsnCode is string && d.hsnCode.size() <= 20))
+        && (!('featured' in d) || d.featured is bool);
+    }
+
+    function isValidOffer(d) {
+      return d.keys().hasAll(['id', 'code', 'title', 'discountType', 'value', 'minOrderAmount', 'active'])
+        && d.keys().hasOnly(['id', 'code', 'title', 'discountType', 'value', 'minOrderAmount', 'branchId', 'active', 'expiresAt'])
+        && isValidId(d.id)
+        && d.code is string && d.code.size() >= 2 && d.code.size() <= 32
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 120
+        && d.discountType in ['percentage', 'fixed']
+        && d.value is number && d.value >= 0 && d.value <= 10000
+        && d.minOrderAmount is number && d.minOrderAmount >= 0
+        && (!('branchId' in d) || (d.branchId is string && d.branchId.size() <= 64))
+        && d.active is bool
+        && (!('expiresAt' in d) || (d.expiresAt is string && d.expiresAt.size() <= 40));
+    }
+
+    function isValidOrder(d) {
+      return d.keys().hasAll(['id', 'orderNumber', 'branchId', 'orderType', 'customerId', 'customerName', 'status', 'paymentMethod', 'paymentStatus', 'subtotal', 'taxAmount', 'totalAmount', 'items', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'orderNumber', 'invoiceNumber', 'branchId', 'tableId', 'tableNumber', 'orderType', 'customerId', 'customerName', 'status', 'paymentMethod', 'paymentStatus', 'paymentRef', 'subtotal', 'discountAmount', 'taxAmount', 'totalAmount', 'couponCode', 'loyaltyRedeemed', 'notes', 'idempotencyKey', 'items', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && d.orderNumber is string && d.orderNumber.size() <= 40
+        && (!('invoiceNumber' in d) || (d.invoiceNumber is string && d.invoiceNumber.size() <= 50))
+        && d.branchId is string && d.branchId.size() <= 64
+        && (!('tableId' in d) || (d.tableId is string && d.tableId.size() <= 64))
+        && (!('tableNumber' in d) || (d.tableNumber is string && d.tableNumber.size() <= 24))
+        && d.orderType in ['dine_in', 'takeaway', 'counter']
+        && d.customerId is string && d.customerId.size() <= 128
+        && d.customerName is string && d.customerName.size() >= 1 && d.customerName.size() <= 120
+        && d.status in ['Pending Payment', 'Order Placed', 'Accepted', 'Preparing', 'Partially Ready', 'Ready', 'Served', 'Completed', 'Cancelled', 'Refund Pending', 'Refunded']
+        && d.paymentMethod in ['cash', 'razorpay', 'upi_counter', 'card_counter', 'split']
+        && d.paymentStatus in ['pending', 'paid', 'failed', 'refund_pending', 'refunded']
+        && (!('paymentRef' in d) || (d.paymentRef is string && d.paymentRef.size() <= 120))
+        && d.subtotal is number && d.subtotal >= 0 && d.subtotal <= 500000
+        && (!('discountAmount' in d) || (d.discountAmount is number && d.discountAmount >= 0))
+        && d.taxAmount is number && d.taxAmount >= 0 && d.taxAmount <= 200000
+        && d.totalAmount is number && d.totalAmount >= 0 && d.totalAmount <= 700000
+        && (!('couponCode' in d) || (d.couponCode is string && d.couponCode.size() <= 40))
+        && (!('loyaltyRedeemed' in d) || (d.loyaltyRedeemed is number && d.loyaltyRedeemed >= 0))
+        && (!('notes' in d) || (d.notes is string && d.notes.size() <= 400))
+        && (!('idempotencyKey' in d) || (d.idempotencyKey is string && d.idempotencyKey.size() <= 100))
+        && d.items is list && d.items.size() >= 1 && d.items.size() <= 40
+        && d.createdAt is string && d.updatedAt is string;
+    }
+
+    function isValidServiceRequest(d) {
+      return d.keys().hasAll(['id', 'branchId', 'tableNumber', 'type', 'status', 'createdBy', 'createdAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'tableNumber', 'type', 'note', 'status', 'createdBy', 'createdAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.tableNumber is string && d.tableNumber.size() <= 24
+        && d.type in ['water', 'tissue', 'assistance', 'bill', 'cleaning']
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.status in ['open', 'resolved']
+        && d.createdBy is string && d.createdBy.size() <= 128
+        && d.createdAt is string;
+    }
+
+    function isValidIngredient(d) {
+      return d.keys().hasAll(['id', 'branchId', 'name', 'unit', 'currentStock', 'minThreshold', 'costPerUnit', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'name', 'unit', 'currentStock', 'minThreshold', 'costPerUnit', 'supplier', 'expiryDate', 'updatedAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
+        && d.unit is string && d.unit.size() >= 1 && d.unit.size() <= 24
+        && d.currentStock is number && d.currentStock >= 0
+        && d.minThreshold is number && d.minThreshold >= 0
+        && d.costPerUnit is number && d.costPerUnit >= 0
+        && (!('supplier' in d) || (d.supplier is string && d.supplier.size() <= 120))
+        && (!('expiryDate' in d) || (d.expiryDate is string && d.expiryDate.size() <= 40))
+        && d.updatedAt is string;
+    }
+
+    function isValidExpense(d) {
+      return d.keys().hasAll(['id', 'branchId', 'category', 'description', 'amount', 'recordedBy', 'createdAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'category', 'description', 'amount', 'recordedBy', 'createdAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.category is string && d.category.size() <= 60
+        && d.description is string && d.description.size() <= 240
+        && d.amount is number && d.amount > 0 && d.amount <= 10000000
+        && d.recordedBy is string && d.recordedBy.size() <= 128
+        && d.createdAt is string;
+    }
+
+    function isValidFeedback(d) {
+      return d.keys().hasAll(['id', 'branchId', 'customerId', 'customerName', 'rating', 'comment', 'createdAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'customerId', 'customerName', 'rating', 'comment', 'createdAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.customerId is string && d.customerId.size() <= 128
+        && d.customerName is string && d.customerName.size() <= 120
+        && d.rating is number && d.rating >= 1 && d.rating <= 5
+        && d.comment is string && d.comment.size() >= 1 && d.comment.size() <= 600
+        && d.createdAt is string;
+    }
+
+    function isValidCashRegister(d) {
+      return d.keys().hasAll(['id', 'branchId', 'cashierUid', 'openingBalance', 'status', 'openedAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'cashierUid', 'openingBalance', 'closingBalance', 'status', 'openedAt', 'closedAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.cashierUid is string && d.cashierUid.size() <= 128
+        && d.openingBalance is number && d.openingBalance >= 0
+        && (!('closingBalance' in d) || (d.closingBalance is number && d.closingBalance >= 0))
+        && d.status in ['open', 'closed']
+        && d.openedAt is string
+        && (!('closedAt' in d) || d.closedAt is string);
+    }
+
+    function isValidReservation(d) {
+      return d.keys().hasAll(['id', 'branchId', 'customerId', 'customerName', 'partySize', 'reservedFor', 'status', 'createdAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'customerId', 'customerName', 'partySize', 'reservedFor', 'status', 'createdAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.customerId is string && d.customerId.size() <= 128
+        && d.customerName is string && d.customerName.size() <= 120
+        && d.partySize is number && d.partySize >= 1 && d.partySize <= 20
+        && d.reservedFor is string && d.reservedFor.size() <= 40
+        && d.status in ['pending', 'confirmed', 'cancelled']
+        && d.createdAt is string;
+    }
+
+    function isValidStockMovement(d) {
+      return d.keys().hasAll(['id', 'branchId', 'ingredientId', 'ingredientName', 'delta', 'reason', 'recordedBy', 'createdAt'])
+        && d.keys().hasOnly(['id', 'branchId', 'ingredientId', 'ingredientName', 'delta', 'reason', 'note', 'recordedBy', 'createdAt'])
+        && isValidId(d.id)
+        && d.branchId is string && d.branchId.size() <= 64
+        && d.ingredientId is string && d.ingredientId.size() <= 80
+        && d.ingredientName is string && d.ingredientName.size() >= 1 && d.ingredientName.size() <= 120
+        && d.delta is number
+        && d.reason in ['restock', 'order_deduction', 'wastage', 'adjustment']
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.recordedBy is string && d.recordedBy.size() <= 128
+        && d.createdAt is string;
+    }
+
+    // Connection check doc
+    match /test/connection {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Private PII user profiles (strictly isolated)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isOwner());
+      allow list: if isOwner();
+      allow create: if isValidId(uid) && isSignedIn() && request.auth.uid == uid && isValidUserProfile(incoming()) && incoming().uid == uid;
+      allow update: if isValidId(uid) && isSignedIn() && isValidUserProfile(incoming()) && incoming().uid == existing().uid && (
+        (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'preferredLanguage', 'deletionRequested', 'updatedAt', 'loyaltyPoints'])) ||
+        isOwner()
+      );
+      allow delete: if isValidId(uid) && isOwner();
+    }
+
+    // RBAC staff role documents (owner, scoped branch admin, or verified invite claim ONLY)
+    match /staffRoles/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && existing().branchId == staffData().branchId));
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(uid) && isValidStaffRole(incoming()) && incoming().uid == uid && (
+        isOwner() ||
+        (isBranchAdmin(incoming().branchId) && incoming().role in ['kitchen', 'waiter', 'cashier']) ||
+        (request.auth.uid == uid && incoming().active == true && matchesActiveInvite(incoming()))
+      );
+      allow update: if isValidId(uid) && isValidStaffRole(incoming()) && incoming().uid == existing().uid && (
+        isOwner() ||
+        (isBranchAdmin(existing().branchId) && existing().role in ['kitchen', 'waiter', 'cashier'] && incoming().role in ['kitchen', 'waiter', 'cashier'] && incoming().branchId == existing().branchId)
+      );
+      allow delete: if isValidId(uid) && isOwner();
+    }
+
+    // Owner/admin employee invitations (verified invited email can read & mark claimedByUid ONLY)
+    match /staffInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isSignedIn() && (
+        isOwner() ||
+        isBranchAdmin(existing().branchId) ||
+        (isVerified() && existing().email == request.auth.token.email.lower())
+      );
+      allow list: if isSignedIn() && (
+        isOwner() ||
+        (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId) ||
+        (isVerified() && resource.data.email == request.auth.token.email.lower())
+      );
+      allow create: if isValidId(inviteId) && isValidStaffInvite(incoming()) && (
+        isOwner() ||
+        (isBranchAdmin(incoming().branchId) && incoming().role in ['kitchen', 'waiter', 'cashier'])
+      );
+      allow update: if isValidId(inviteId) && isValidStaffInvite(incoming()) && (
+        isOwner() ||
+        (isBranchAdmin(existing().branchId) && existing().role in ['kitchen', 'waiter', 'cashier'] && incoming().role in ['kitchen', 'waiter', 'cashier'] && incoming().branchId == existing().branchId) ||
+        (isVerified() && existing().email == request.auth.token.email.lower() && existing().active == true && incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt']) && incoming().claimedByUid == request.auth.uid)
+      );
+      allow delete: if isValidId(inviteId) && isOwner();
+    }
+
+    // Employee shift attendance logs (owner & branch admin isolated)
+    match /attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && isBranchAdmin(existing().branchId);
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(attendanceId) && isBranchAdmin(incoming().branchId) && isValidAttendance(incoming()) && incoming().recordedBy == request.auth.uid;
+      allow update: if isValidId(attendanceId) && isBranchAdmin(existing().branchId) && isValidAttendance(incoming()) && incoming().branchId == existing().branchId;
+      allow delete: if isValidId(attendanceId) && isOwner();
+    }
+
+    // Immutable security & operations audit logs
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && (isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && existing().branchId == staffData().branchId));
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(logId) && isSignedIn() && isValidAuditLog(incoming()) && incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Public catalog: branches, categories, products, offers
+    match /branches/{branchId} {
+      allow get: if isValidId(branchId);
+      allow list: if true;
+      allow create, update: if isValidId(branchId) && isOwner() && isValidBranch(incoming());
+      allow delete: if isValidId(branchId) && isOwner();
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create, update: if isValidId(categoryId) && isAnyActiveStaff() && (isOwner() || isStaffRole('admin')) && isValidCategory(incoming());
+      allow delete: if isValidId(categoryId) && isOwner();
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isValidId(productId) && (isOwner() || isStaffRole('admin')) && isValidProduct(incoming());
+      allow update: if isValidId(productId) && isValidProduct(incoming()) && (
+        isOwner() ||
+        isStaffRole('admin') ||
+        (isStaffRole('kitchen') && incoming().diff(existing()).affectedKeys().hasOnly(['available']))
+      );
+      allow delete: if isValidId(productId) && isOwner();
+    }
+
+    match /offers/{offerId} {
+      allow get: if isValidId(offerId);
+      allow list: if true;
+      allow create, update: if isValidId(offerId) && (isOwner() || isStaffRole('admin')) && isValidOffer(incoming());
+      allow delete: if isValidId(offerId) && isOwner();
+    }
+
+    // Tables (non-PII operational state)
+    match /tables/{tableId} {
+      allow get: if isValidId(tableId);
+      allow list: if true;
+      allow create: if isValidId(tableId) && isBranchAdmin(incoming().branchId) && isValidTable(incoming());
+      allow update: if isValidId(tableId) && isValidTable(incoming()) && (
+        isBranchAdmin(existing().branchId) ||
+        (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+        (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && incoming().status in ['Occupied', 'Order Placed', 'Bill Requested'])
+      );
+      allow delete: if isValidId(tableId) && isBranchAdmin(existing().branchId);
+    }
+
+    // Orders (customer sees own; staff sees assigned branch; owner sees all)
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isSignedIn() && (existing().customerId == request.auth.uid || isAnyStaffForBranch(existing().branchId));
+      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && (
+        (incoming().customerId == request.auth.uid && incoming().status in ['Order Placed', 'Pending Payment']) ||
+        isAnyStaffForBranch(incoming().branchId)
+      );
+      allow update: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && incoming().customerId == existing().customerId && incoming().branchId == existing().branchId && (
+        isOwner() ||
+        isBranchAdmin(existing().branchId) ||
+        (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'items', 'paymentStatus', 'paymentMethod', 'paymentRef', 'discountAmount', 'totalAmount', 'invoiceNumber', 'updatedAt'])) ||
+        (existing().customerId == request.auth.uid && existing().status == 'Order Placed' && incoming().status == 'Cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+      );
+      allow delete: if isValidId(orderId) && isOwner();
+    }
+
+    // Service requests (water, tissue, bill, assistance)
+    match /serviceRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().createdBy == request.auth.uid || isAnyStaffForBranch(existing().branchId));
+      allow list: if isSignedIn() && (isOwner() || resource.data.createdBy == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(requestId) && isSignedIn() && isValidServiceRequest(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update: if isValidId(requestId) && isValidServiceRequest(incoming()) && isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(requestId) && isOwner();
+    }
+
+    // Inventory ingredients (staff read; owner/admin write)
+    match /ingredients/{ingredientId} {
+      allow get: if isValidId(ingredientId) && isAnyStaffForBranch(existing().branchId);
+      allow list: if isSignedIn() && (isOwner() || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(ingredientId) && isBranchAdmin(incoming().branchId) && isValidIngredient(incoming());
+      allow update: if isValidId(ingredientId) && isValidIngredient(incoming()) && (isBranchAdmin(existing().branchId) || (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt'])));
+      allow delete: if isValidId(ingredientId) && isBranchAdmin(existing().branchId);
+    }
+
+    // Ingredient stock audit trail (branch isolated)
+    match /stockMovements/{movementId} {
+      allow get: if isValidId(movementId) && isAnyStaffForBranch(existing().branchId);
+      allow list: if isSignedIn() && (isOwner() || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(movementId) && isAnyStaffForBranch(incoming().branchId) && isValidStockMovement(incoming()) && incoming().recordedBy == request.auth.uid;
+      allow update, delete: if isValidId(movementId) && isOwner();
+    }
+
+    // Expenses (owner and branch admin ONLY â€” never exposed to kitchen/waiter/customer)
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && isBranchAdmin(existing().branchId);
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(expenseId) && isBranchAdmin(incoming().branchId) && isValidExpense(incoming()) && incoming().recordedBy == request.auth.uid;
+      allow update: if isValidId(expenseId) && isBranchAdmin(existing().branchId) && isValidExpense(incoming());
+      allow delete: if isValidId(expenseId) && isOwner();
+    }
+
+    // Customer feedback
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId);
+      allow list: if true;
+      allow create: if isValidId(feedbackId) && isSignedIn() && isValidFeedback(incoming()) && incoming().customerId == request.auth.uid;
+      allow update, delete: if isValidId(feedbackId) && isOwner();
+    }
+
+    // Cash registers (cashier, admin, owner only)
+    match /cashRegisters/{registerId} {
+      allow get: if isValidId(registerId) && (isBranchAdmin(existing().branchId) || (isStaffRole('cashier') && existing().branchId == staffData().branchId));
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().role in ['admin', 'cashier'] && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(registerId) && isAnyStaffForBranch(incoming().branchId) && isValidCashRegister(incoming()) && incoming().cashierUid == request.auth.uid;
+      allow update: if isValidId(registerId) && isValidCashRegister(incoming()) && (isBranchAdmin(existing().branchId) || existing().cashierUid == request.auth.uid);
+      allow delete: if isValidId(registerId) && isOwner();
+    }
+
+    // Reservations
+    match /reservations/{reservationId} {
+      allow get: if isValidId(reservationId) && isSignedIn() && (existing().customerId == request.auth.uid || isAnyStaffForBranch(existing().branchId));
+      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(reservationId) && isSignedIn() && isValidReservation(incoming()) && incoming().customerId == request.auth.uid;
+      allow update: if isValidId(reservationId) && isValidReservation(incoming()) && (isBranchAdmin(existing().branchId) || (existing().customerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status'])));
+      allow delete: if isValidId(reservationId) && isOwner();
+    }
+  }
+}
+
+

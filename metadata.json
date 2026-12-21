@@ -1,0 +1,6 @@
+{
+  "name": "TRISPA CAFÉ",
+  "description": "TRISPA CAFÉ — Five Hearts. One Brew. Smart multi-branch Indian café management system with QR table ordering, live kitchen display, waiter & cashier POS, inventory costing, and owner analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
