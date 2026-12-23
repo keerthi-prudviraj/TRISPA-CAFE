@@ -169,6 +169,40 @@ pipeline {
                 }
             }
         }
+        stage('Deploy to Local Kubernetes') {
+            steps {
+                powershell '''
+                    $ErrorActionPreference = "Stop"
+
+                    $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User") + ";" + $env:Path
+
+                    $image = '{0}:ci-{1}' -f $env:IMAGE_NAME, $env:BUILD_NUMBER
+
+                    kind load docker-image $image --name trispa-cafe
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Kind image loading failed"
+                    }
+
+                    kubectl --context kind-trispa-cafe -n trispa-cafe set image deployment/trispa-web "web=$image"
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Kubernetes deployment failed"
+                    }
+
+                    kubectl --context kind-trispa-cafe -n trispa-cafe rollout status deployment/trispa-web --timeout=180s
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Kubernetes rollout failed"
+                    }
+
+                    kubectl --context kind-trispa-cafe -n trispa-cafe get pods -o wide
+
+                    Write-Host "TRISPA CAFE Kubernetes deployment successful"
+                '''
+            }
+        }
+
     }
 
     post {
