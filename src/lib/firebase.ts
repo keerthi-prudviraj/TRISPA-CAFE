@@ -66,25 +66,16 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('Firestore operation failed', operationType);
+  throw new Error('Unable to complete the database operation.');
+}
+
+export async function secureFetch(url: string, init: RequestInit = {}) {
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) throw new Error('Please sign in first.');
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  return fetch(url, { ...init, headers });
 }
 
 export async function testConnection(): Promise<boolean> {

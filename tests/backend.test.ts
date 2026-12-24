@@ -201,3 +201,23 @@ test('checkRolePermission enforces role restrictions and branch isolation', () =
   assert.equal(checkRolePermission('customer', ['cashier']), false);
 });
 
+
+test('catalog pricing rejects invalid input and computes approved variants', async () => {
+  const { trustedUnitPrice } = await import('../server.ts');
+  assert.equal(trustedUnitPrice(100, 10, 'Large'), 120);
+  assert.equal(trustedUnitPrice(100, 10, 'Regular', true), 100);
+  assert.throws(() => trustedUnitPrice(-1, 0));
+  assert.throws(() => trustedUnitPrice(100, 99));
+  assert.throws(() => trustedUnitPrice(100, 0, 'Unknown'));
+});
+
+test('order transition restrictions prevent unauthorized settlement and cancellation', async () => {
+  const { orderTransitionAllowed, checkRolePermission } = await import('../server.ts');
+  assert.equal(orderTransitionAllowed('customer', 'Order Placed', 'Completed', true), false);
+  assert.equal(orderTransitionAllowed('customer', 'Order Placed', 'Cancelled', false), false);
+  assert.equal(orderTransitionAllowed('customer', 'Order Placed', 'Cancelled', true), true);
+  assert.equal(orderTransitionAllowed('kitchen', 'Preparing', 'Completed', false), false);
+  assert.equal(orderTransitionAllowed('kitchen', 'Preparing', 'Ready', false), true);
+  assert.equal(orderTransitionAllowed('cashier', 'Served', 'Completed', false), true);
+  assert.equal(checkRolePermission('cashier', ['cashier'], undefined, 'branch-a'), false);
+});

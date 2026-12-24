@@ -1,4 +1,4 @@
-﻿import crypto from 'node:crypto';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -8,6 +8,9 @@ import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import dotenv from 'dotenv';
+import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
 
 dotenv.config();
 
@@ -39,10 +42,11 @@ export function loadOrCreateQrSecret(): { secret: string; source: 'env' | 'file'
 const qrSecretInfo = loadOrCreateQrSecret();
 const QR_SIGNING_SECRET = qrSecretInfo.secret;
 const hasPersistentQrSecret = qrSecretInfo.source === 'env' || qrSecretInfo.source === 'file';
-const OWNER_EMAIL = (process.env.OWNER_EMAIL || 'keerthiprudvi599@gmail.com').trim().toLowerCase();
-const hasResendEmail = Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM);
-const hasRazorpay = Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
-const hasRazorpayWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
+const OWNER_EMAIL = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+const hasResendEmail: boolean = false;
+// Online checkout remains disabled until a verified settlement flow is implemented.
+const hasRazorpay: boolean = false;
+const hasRazorpayWebhook: boolean = false;
 
 // --- Server-Side Security & Auth Primitives ---
 
@@ -169,7 +173,7 @@ export function checkRolePermission(
 ): boolean {
   if (!allowedRoles.includes(role)) return false;
   if (role === 'owner') return true;
-  if (targetBranchId && actorBranchId && actorBranchId !== targetBranchId) return false;
+  if (targetBranchId && actorBranchId !== targetBranchId) return false;
   return true;
 }
 
@@ -206,21 +210,27 @@ const metrics = {
 };
 
 // Lightweight sliding-window rate limiter per IP
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function rateLimit(maxPerMinute = 120) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  let lastCleanup = 0;
   return (req: Request, res: Response, next: NextFunction) => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
-    const bucket = rateBuckets.get(ip);
-    if (!bucket || now > bucket.resetAt) {
-      rateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
-      next();
-      return;
+    if (now - lastCleanup > 60_000) {
+      for (const [key, value] of buckets) if (value.resetAt <= now) buckets.delete(key);
+      lastCleanup = now;
     }
-    bucket.count += 1;
-    if (bucket.count > maxPerMinute) {
-      res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
-      return;
+    let bucket = buckets.get(ip);
+    if (!bucket || bucket.resetAt <= now) {
+      if (buckets.size >= 10_000 && !buckets.has(ip)) {
+        res.status(429).json({ error: 'Please retry later.' }); return;
+      }
+      bucket = { count: 0, resetAt: now + 60_000 };
+      buckets.set(ip, bucket);
+    }
+    if (++bucket.count > maxPerMinute) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many requests. Please slow down.' }); return;
     }
     next();
   };
@@ -327,6 +337,92 @@ const broadcastSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
 });
 
+// Privileged database access is available only to the local backend.
+class ApiError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+type Actor = { uid: string; email: string; name: string; role: SessionClaims['role']; branchId?: string };
+function adminServices() {
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (!projectId || !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    throw new ApiError(503, 'Server authentication is not configured.');
+  }
+  const app = getApps()[0] || initializeApp({ credential: applicationDefault(), projectId });
+  return { auth: getAuth(app), db: getFirestore(app, process.env.FIRESTORE_DATABASE_ID || '(default)') };
+}
+async function authenticate(token: string): Promise<Actor> {
+  if (!token || token.length > 16384) throw new ApiError(401, 'Sign in required.');
+  const { auth, db } = adminServices();
+  let claims;
+  try { claims = await auth.verifyIdToken(token, true); }
+  catch { throw new ApiError(401, 'Invalid or expired sign-in.'); }
+  if (!claims.email_verified || !claims.email) throw new ApiError(403, 'Verify your email before continuing.');
+  const email = claims.email.toLowerCase();
+  const actor: Actor = { uid: claims.uid, email, name: claims.name || email.split('@')[0], role: 'customer' };
+  if (OWNER_EMAIL && email === OWNER_EMAIL && (!process.env.OWNER_UID || claims.uid === process.env.OWNER_UID)) {
+    actor.role = 'owner'; return actor;
+  }
+  const role = (await db.collection('staffRoles').doc(claims.uid).get()).data();
+  if (role?.active === true && role.uid === claims.uid && role.email?.toLowerCase() === email &&
+      ['owner', 'admin', 'kitchen', 'waiter', 'cashier'].includes(role.role)) {
+    actor.role = role.role; actor.branchId = role.branchId;
+  }
+  return actor;
+}
+function requestActor(req: Request) {
+  const header = req.get('authorization') || '';
+  return authenticate(header.startsWith('Bearer ') ? header.slice(7) : '');
+}
+function branchAccess(actor: Actor, branchId: string, roles: SessionClaims['role'][]) {
+  return checkRolePermission(actor.role, roles, actor.branchId, branchId);
+}
+function apiFailure(res: Response, error: unknown) {
+  if (error instanceof ApiError) { res.status(error.status).json({ error: error.message }); return; }
+  metrics.httpErrorsTotal += 1;
+  console.error('Privileged API request failed');
+  res.status(500).json({ error: 'Unable to complete request. Please retry.' });
+}
+const idSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const orderIntentSchema = z.object({
+  requestId: idSchema,
+  mode: z.enum(['customer', 'pos']),
+  branchId: idSchema,
+  orderType: z.enum(['dine_in', 'takeaway', 'counter']),
+  tableId: idSchema.optional(),
+  tableNumber: z.string().min(1).max(24).optional(),
+  items: z.array(z.object({
+    productId: idSchema, qty: z.number().int().min(1).max(100),
+    variant: z.enum(['Regular','Large']).optional(),
+    instructions: z.string().max(200).optional(),
+  })).min(1).max(40),
+  notes: z.string().max(400).optional(),
+  couponCode: z.string().max(40).optional(),
+  loyaltyRedeemed: z.number().int().min(0).max(10000).default(0),
+  posDiscountPercent: z.number().min(0).max(50).default(0),
+  paymentMethod: z.enum(['cash','upi_counter','card_counter','split']),
+}).strict();
+export function trustedUnitPrice(price: number, discount: number, variant?: string, pos = false) {
+  if (!Number.isFinite(price) || price < 0 || price > 50000 ||
+      !Number.isFinite(discount) || discount < 0 || discount > 90 ||
+      (variant && !['Regular','Large'].includes(variant))) throw new ApiError(400, 'Invalid catalog price.');
+  return (pos ? price : Math.round(price * (1 - discount / 100))) + (variant === 'Large' ? 30 : 0);
+}
+export function orderTransitionAllowed(role: SessionClaims['role'], existingStatus: string, next: string, own: boolean) {
+  if (role === 'customer') return own && existingStatus === 'Order Placed' && next === 'Cancelled';
+  if (['owner','admin','cashier'].includes(role) && next === 'Completed')
+    return ['Order Placed','Accepted','Preparing','Partially Ready','Ready','Served'].includes(existingStatus);
+  if (['owner','admin','waiter'].includes(role) && next === 'Served')
+    return ['Ready','Partially Ready'].includes(existingStatus);
+  if (['owner','admin','kitchen'].includes(role)) {
+    return (existingStatus === 'Order Placed' && ['Accepted','Preparing','Ready'].includes(next)) ||
+      (existingStatus === 'Accepted' && ['Preparing','Ready'].includes(next)) ||
+      (['Preparing','Partially Ready'].includes(existingStatus) && next === 'Ready');
+  }
+  return false;
+}
+const paymentMethods = ['cash','upi_counter','card_counter','split'] as const;
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -352,7 +448,7 @@ async function startServer() {
 
   // HTTP server + real WebSocket server on same port (3000)
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 4096, perMessageDeflate: false });
 
   const rooms = new Map<string, Set<WebSocket>>();
   const clientRooms = new WeakMap<WebSocket, Set<string>>();
@@ -382,8 +478,6 @@ async function startServer() {
     const targets = new Set<WebSocket>();
     const roomSet = rooms.get(room);
     if (roomSet) roomSet.forEach((ws) => targets.add(ws));
-    const allSet = rooms.get('all');
-    if (allSet) allSet.forEach((ws) => targets.add(ws));
     for (const ws of targets) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(encoded);
@@ -392,26 +486,37 @@ async function startServer() {
     }
   }
 
-  wss.on('connection', (ws) => {
-    joinRoom(ws, 'all');
-    ws.send(JSON.stringify({ type: 'connection:ready', timestamp: new Date().toISOString() }));
-
-    ws.on('message', (raw) => {
+  wss.on('connection', (ws, req) => {
+    const origin = req.headers.origin;
+    const expectedOrigin = process.env.APP_URL?.replace(/\/$/, '');
+    if (wss.clients.size > 150 || (expectedOrigin && origin !== expectedOrigin)) { ws.close(1008); return; }
+    let authenticating = false;
+    let authenticated = false;
+    const deadline = setTimeout(() => ws.close(1008), 10_000);
+    const expiry = setTimeout(() => ws.close(1000), 5 * 60_000);
+    ws.on('message', async (raw) => {
+      if (authenticating) return;
       try {
         const msg = JSON.parse(String(raw));
-        if (msg.type === 'subscribe' && typeof msg.room === 'string' && msg.room.length <= 80) {
+        if (!authenticated && msg.type === 'authenticate' && typeof msg.token === 'string' &&
+            typeof msg.room === 'string' && /^branch:[A-Za-z0-9_-]{1,128}$/.test(msg.room)) {
+          authenticating = true;
+          const actor = await authenticate(msg.token);
+          if (!branchAccess(actor, msg.room.slice(7), ['owner','admin','kitchen','waiter','cashier'])) {
+            ws.close(1008); return;
+          }
+          if (ws.readyState !== WebSocket.OPEN) return;
+          authenticated = true;
+          clearTimeout(deadline);
           joinRoom(ws, msg.room);
-          ws.send(JSON.stringify({ type: 'subscribed', room: msg.room }));
-        } else if (msg.type === 'ping') {
-          ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+          ws.send(JSON.stringify({ type: 'connection:ready' }));
         }
-      } catch {
-        // Ignore malformed socket frames
-      }
+      } catch { ws.close(1008); }
+      finally { authenticating = false; }
     });
-
-    ws.on('close', () => leaveAllRooms(ws));
-    ws.on('error', () => leaveAllRooms(ws));
+    const cleanup = () => { clearTimeout(deadline); clearTimeout(expiry); leaveAllRooms(ws); };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
   });
 
   // --- API Routes ---
@@ -419,14 +524,14 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      service: 'TRISPA CAFÃ‰ API',
+      service: 'TRISPA CAFÉ API',
       uptimeSeconds: Math.floor((Date.now() - metrics.startedAt) / 1000),
       integrations: {
         qrSigning: { configured: true, persistentSecret: hasPersistentQrSecret, source: qrSecretInfo.source },
         ownerProvisioning: { configured: Boolean(OWNER_EMAIL) },
         emailOtp: { configured: hasResendEmail, provider: hasResendEmail ? 'resend' : 'firebase-auth-link' },
         razorpay: { configured: hasRazorpay, webhookConfigured: hasRazorpayWebhook },
-        firebase: { configured: true },
+        firebase: { configured: Boolean(process.env.FIREBASE_PROJECT_ID && process.env.GOOGLE_APPLICATION_CREDENTIALS) },
         websocket: { activeClients: wss.clients.size },
       },
     });
@@ -467,20 +572,9 @@ async function startServer() {
     res.send(body + '\n');
   });
 
-  // Real-time event broadcast endpoint for authenticated client portals
-  app.post('/api/events/broadcast', rateLimit(180), (req, res) => {
-    const parsed = broadcastSchema.safeParse(req.body);
-    if (!parsed.success) {
-      metrics.httpErrorsTotal += 1;
-      res.status(400).json({ error: 'Invalid event payload' });
-      return;
-    }
-    broadcastToRoom(parsed.data.channel, {
-      type: parsed.data.type,
-      channel: parsed.data.channel,
-      payload: parsed.data.payload,
-    });
-    res.json({ ok: true });
+  // Only authoritative server mutations may broadcast.
+  app.post('/api/events/broadcast', (_req, res) => {
+    res.status(410).json({ error: 'Client event broadcast is disabled.' });
   });
 
   // Server-signed tamper-resistant table QR code generator
@@ -492,12 +586,15 @@ async function startServer() {
       return;
     }
     try {
+      const actor = await requestActor(req);
       const { branchId, tableId, tableNumber, qrVersion } = parsed.data;
+      if (!branchAccess(actor, branchId, ['owner','admin'])) throw new ApiError(403, 'QR management denied.');
+      const table = (await adminServices().db.collection('tables').doc(tableId).get()).data();
+      if (!table || table.branchId !== branchId || table.number !== tableNumber ||
+          table.qrVersion !== qrVersion || table.qrActive !== true) throw new ApiError(400, 'Table QR is inactive or outdated.');
       const token = signQrPayload(branchId, tableId, tableNumber, qrVersion);
-      const baseOrigin =
-        parsed.data.origin ||
-        process.env.APP_URL ||
-        `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      const baseOrigin = process.env.APP_URL;
+      if (!baseOrigin) throw new ApiError(503, 'Application URL not configured.');
       const qrUrl = `${baseOrigin.replace(/\/$/, '')}/menu?qr=${encodeURIComponent(token)}`;
       const qrDataUrl = await QRCode.toDataURL(qrUrl, {
         width: 512,
@@ -506,13 +603,10 @@ async function startServer() {
       });
       metrics.qrTokensSigned += 1;
       res.json({ token, qrUrl, qrDataUrl, persistentSecret: hasPersistentQrSecret });
-    } catch {
-      metrics.httpErrorsTotal += 1;
-      res.status(500).json({ error: 'Failed to generate signed QR code' });
-    }
+    } catch (error) { apiFailure(res, error); }
   });
 
-  app.post('/api/qr/verify', rateLimit(120), (req, res) => {
+  app.post('/api/qr/verify', rateLimit(120), async (req, res) => {
     const token = typeof req.body?.token === 'string' ? req.body.token : '';
     if (!token || token.length > 512) {
       res.status(400).json({ valid: false, error: 'Missing or invalid QR token' });
@@ -523,193 +617,158 @@ async function startServer() {
       res.status(401).json({ valid: false, error: 'QR token signature verification failed or token expired.' });
       return;
     }
-    res.json({ valid: true, ...decoded });
-  });
-
-  // Server-side monetary total verification
-  app.post('/api/orders/validate-total', rateLimit(120), (req, res) => {
-    const parsed = orderTotalSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid order total calculation input' });
-      return;
-    }
-    const result = calculateOrderTotals(parsed.data);
-    res.json(result);
-  });
-
-  // Razorpay payment creation (real API only â€” never simulates payment success)
-  app.post('/api/payments/create-order', rateLimit(40), async (req, res) => {
-    if (!hasRazorpay) {
-      res.status(503).json({
-        configured: false,
-        error:
-          'Razorpay credentials are not configured on the server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in environment secrets, or select Cash / Counter payment.',
-      });
-      return;
-    }
-    const parsed = createPaymentSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid payment order request' });
-      return;
-    }
     try {
-      const auth = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64');
-      const amountPaise = Math.round(parsed.data.amountInRupees * 100);
-      const response = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${auth}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          amount: amountPaise,
-          currency: 'INR',
-          receipt: parsed.data.receipt,
-          notes: parsed.data.notes || {},
-        }),
-      });
-      if (!response.ok) {
-        const errText = await response.text();
-        console.error('Razorpay create order error:', response.status, errText);
-        res.status(502).json({ error: 'Payment gateway rejected order creation.' });
-        return;
+      const table = (await adminServices().db.collection('tables').doc(decoded.tableId).get()).data();
+      if (!table || table.branchId !== decoded.branchId || table.number !== decoded.tableNumber ||
+          table.qrVersion !== decoded.qrVersion || table.qrActive !== true) {
+        res.status(401).json({ valid: false, error: 'QR no longer active.' }); return;
       }
-      const razorpayOrder = await response.json();
-      res.json({
-        configured: true,
-        keyId: process.env.RAZORPAY_KEY_ID,
-        order: razorpayOrder,
+      res.json({ valid: true, ...decoded });
+    } catch (error) { apiFailure(res, error); }
+  });
+
+  app.post('/api/orders/validate-total', (_req, res) => res.status(410).json({ error: 'Use secure checkout.' }));
+  app.post(['/api/payments/create-order','/api/payments/verify','/api/payments/webhook'], (_req, res) =>
+    res.status(503).json({ configured: false, error: 'Online checkout is disabled pending verified payment integration.' }));
+
+  app.post('/api/orders', rateLimit(20), async (req, res) => {
+    try {
+      const actor = await requestActor(req);
+      const input = orderIntentSchema.parse(req.body);
+      const pos = input.mode === 'pos';
+      if (pos && !branchAccess(actor, input.branchId, ['owner','admin','cashier'])) throw new ApiError(403, 'POS access denied.');
+      if (!pos && (input.orderType === 'counter' || input.paymentMethod !== 'cash' || input.posDiscountPercent !== 0))
+        throw new ApiError(403, 'Invalid customer payment or order type.');
+      if (pos && (input.loyaltyRedeemed || input.couponCode)) throw new ApiError(400, 'POS discounts use the authorized discount field.');
+      if (input.orderType === 'dine_in' && !input.tableId && !input.tableNumber) throw new ApiError(400, 'Select a table.');
+      if (input.orderType !== 'dine_in' && (input.tableId || input.tableNumber)) throw new ApiError(400, 'Unexpected table.');
+      const { db } = adminServices();
+      const intentHash = crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex');
+      const id = 'ord-' + crypto.createHash('sha256').update(actor.uid + ':' + input.requestId).digest('hex').slice(0, 40);
+      const ref = db.collection('orders').doc(id);
+      const order = await db.runTransaction(async tx => {
+        const prev = await tx.get(ref);
+        if (prev.exists) {
+          const prior = prev.data()!;
+          if (prior.customerId !== actor.uid) throw new ApiError(403, 'Order access denied.');
+          if (prior.intentHash !== intentHash) throw new ApiError(409, 'Checkout request changed. Start a new order.');
+          return prior;
+        }
+        const branch = (await tx.get(db.collection('branches').doc(input.branchId))).data();
+        if (!branch?.active || !Number.isFinite(branch.taxRatePercent) || branch.taxRatePercent < 0 || branch.taxRatePercent > 40)
+          throw new ApiError(400, 'Branch unavailable.');
+        const profileRef = db.collection('users').doc(actor.uid);
+        const profile = (await tx.get(profileRef)).data();
+        let tableRef: FirebaseFirestore.DocumentReference | undefined;
+        let table: FirebaseFirestore.DocumentData | undefined;
+        if (input.orderType === 'dine_in') {
+          if (input.tableId) {
+            tableRef = db.collection('tables').doc(input.tableId);
+            table = (await tx.get(tableRef)).data();
+          } else {
+            const result = await tx.get(db.collection('tables').where('branchId','==',input.branchId)
+              .where('number','==',input.tableNumber!.padStart(2,'0')).limit(2));
+            if (result.size === 1) { tableRef = result.docs[0].ref; table = result.docs[0].data(); }
+          }
+          if (!table || table.branchId !== input.branchId || table.status === 'Inactive' ||
+              (input.tableNumber && table.number !== input.tableNumber.padStart(2,'0'))) throw new ApiError(400, 'Invalid table.');
+        }
+        const items = [];
+        for (const item of input.items) {
+          const product = (await tx.get(db.collection('products').doc(item.productId))).data();
+          if (!product?.available || typeof product.name !== 'string' || typeof product.station !== 'string')
+            throw new ApiError(400, 'A selected item is unavailable.');
+          const unitPrice = trustedUnitPrice(product.price, product.discountPercent ?? 0, item.variant, pos);
+          items.push({ productId: item.productId, name: product.name, station: product.station,
+            qty: item.qty, unitPrice, itemStatus: 'Queued',
+            ...(item.variant ? { variant: item.variant } : {}),
+            ...(item.instructions ? { instructions: item.instructions } : {}),
+            ...(typeof product.prepCost === 'number' ? { prepCost: product.prepCost } : {}) });
+        }
+        const subtotal = items.reduce((a,b) => a + b.qty*b.unitPrice, 0);
+        if (subtotal > 500000) throw new ApiError(400, 'Order exceeds limit.');
+        let discount = pos ? Math.round(subtotal * input.posDiscountPercent / 100) : 0;
+        if (input.couponCode) {
+          const offers = await tx.get(db.collection('offers').where('code','==',input.couponCode.trim().toUpperCase()).limit(10));
+          const offer = offers.docs.map(d => d.data()).find(o => o.active && (!o.branchId || o.branchId === input.branchId) &&
+            (!o.expiresAt || Date.parse(o.expiresAt) > Date.now()) && subtotal >= o.minOrderAmount);
+          if (!offer || !Number.isFinite(offer.value) || offer.value < 0 ||
+              (offer.discountType === 'percentage' && offer.value > 100)) throw new ApiError(400, 'Coupon unavailable.');
+          discount = offer.discountType === 'percentage' ? Math.round(subtotal * offer.value / 100) : Math.min(subtotal, offer.value);
+        }
+        const balance = Number.isSafeInteger(profile?.loyaltyPoints) ? Math.max(0, profile!.loyaltyPoints) : 0;
+        if (input.loyaltyRedeemed > Math.min(balance, Math.floor(subtotal * .25), Math.max(0, Math.floor(subtotal-discount))))
+          throw new ApiError(400, 'Insufficient or invalid loyalty redemption.');
+        const totals = calculateOrderTotals({ items, taxRatePercent: branch.taxRatePercent, discountAmount: discount, loyaltyPointsRedeemed: input.loyaltyRedeemed });
+        const now = new Date().toISOString();
+        const code = crypto.randomBytes(6).toString('hex').toUpperCase();
+        const result = { id, orderNumber: (pos ? 'POS-' : 'TC-') + code, invoiceNumber: 'INV-' + now.slice(0,4) + '-' + code,
+          branchId: input.branchId, orderType: input.orderType, customerId: actor.uid,
+          customerName: pos ? 'Walk-in Guest' : String(profile?.fullName || actor.name).slice(0,120),
+          status: 'Order Placed', paymentMethod: input.paymentMethod, paymentStatus: pos ? 'paid' : 'pending',
+          ...(pos ? { paymentRef: 'COUNTER-' + code } : {}),
+          subtotal: totals.subtotal, discountAmount: totals.discountAmount, taxAmount: totals.taxAmount, totalAmount: totals.totalAmount,
+          loyaltyRedeemed: input.loyaltyRedeemed, ...(input.couponCode ? { couponCode: input.couponCode } : {}),
+          ...(input.notes ? { notes: input.notes } : {}), ...(table && tableRef ? { tableId: tableRef.id, tableNumber: table.number } : {}),
+          items, createdAt: now, updatedAt: now, idempotencyKey: input.requestId, intentHash };
+        tx.create(ref, result);
+        if (tableRef) tx.update(tableRef, { status: 'Order Placed', updatedAt: now });
+        if (input.loyaltyRedeemed && profile) tx.update(profileRef, { loyaltyPoints: balance - input.loyaltyRedeemed, updatedAt: now });
+        return result;
       });
+      broadcastToRoom('branch:' + order.branchId, { type: 'order:created', payload: { orderId: order.id, status: order.status } });
+      res.json(order);
     } catch (error) {
-      console.error('Razorpay network error:', error);
-      res.status(502).json({ error: 'Unable to reach Razorpay payment gateway.' });
+      if (error instanceof z.ZodError) res.status(400).json({ error: 'Invalid checkout request.' });
+      else apiFailure(res, error);
     }
   });
 
-  // Server-side Razorpay signature verification
-  app.post('/api/payments/verify', rateLimit(60), (req, res) => {
-    if (!hasRazorpay || !process.env.RAZORPAY_KEY_SECRET) {
-      res.status(503).json({
-        configured: false,
-        error: 'Razorpay secret is not configured. Payment verification requires server credentials.',
-      });
-      return;
-    }
-    const parsed = verifyPaymentSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ verified: false, error: 'Missing required payment signature fields.' });
-      return;
-    }
-    const ok = verifyRazorpaySignature(
-      parsed.data.razorpay_order_id,
-      parsed.data.razorpay_payment_id,
-      parsed.data.razorpay_signature,
-      process.env.RAZORPAY_KEY_SECRET,
-    );
-    if (!ok) {
-      res.status(400).json({ verified: false, error: 'Invalid payment signature. Order not marked paid.' });
-      return;
-    }
-    verifiedPayments.set(parsed.data.razorpay_payment_id, {
-      orderId: parsed.data.razorpay_order_id,
-      paymentId: parsed.data.razorpay_payment_id,
-      verifiedAt: new Date().toISOString(),
-    });
-    res.json({ verified: true, paymentId: parsed.data.razorpay_payment_id });
-  });
-
-  // Signed Razorpay webhook with duplicate event protection
-  app.post('/api/payments/webhook', (req: Request & { rawBody?: string }, res) => {
-    if (!hasRazorpayWebhook || !process.env.RAZORPAY_WEBHOOK_SECRET) {
-      res.status(503).json({ error: 'Webhook secret not configured.' });
-      return;
-    }
-    const sig = req.headers['x-razorpay-signature'];
-    const eventId = req.headers['x-razorpay-event-id'];
-    if (typeof sig !== 'string' || !req.rawBody) {
-      res.status(400).json({ error: 'Missing webhook signature' });
-      return;
-    }
-    if (!verifyWebhookSignature(req.rawBody, sig, process.env.RAZORPAY_WEBHOOK_SECRET)) {
-      res.status(401).json({ error: 'Invalid webhook signature' });
-      return;
-    }
-    if (typeof eventId === 'string' && processedWebhookEvents.has(eventId)) {
-      res.json({ status: 'duplicate_ignored' });
-      return;
-    }
-    if (typeof eventId === 'string') {
-      processedWebhookEvents.add(eventId);
-    }
-    const eventType = typeof req.body?.event === 'string' ? req.body.event : 'unknown';
-    broadcastToRoom('all', { type: 'payment:webhook', event: eventType });
-    res.json({ status: 'ok', event: eventType });
-  });
-
-  // Real email OTP dispatch (never exposes or logs OTP values; never fakes success)
-  app.post('/api/auth/otp/send', rateLimit(10), async (req, res) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 180) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (!hasResendEmail || !process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-      res.status(503).json({
-        configured: false,
-        provider: 'firebase-auth-link',
-        error:
-          'Custom email OTP provider is not configured on the server. Set RESEND_API_KEY and EMAIL_FROM in secrets, or use the Firebase email verification link sent on sign-up.',
-      });
-      return;
-    }
+  app.patch('/api/orders/:id/status', rateLimit(60), async (req, res) => {
     try {
-      const { code } = createOtpChallenge(email);
-      const sendRes = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: process.env.EMAIL_FROM,
-          to: [email],
-          subject: 'Your TRISPA CAFÃ‰ Verification Code',
-          text: `Your TRISPA CAFÃ‰ verification code is ${code}. It expires in 5 minutes. Do not share this code with anyone.`,
-        }),
+      const actor = await requestActor(req);
+      const id = idSchema.parse(req.params.id);
+      const input = z.object({ status: z.enum(['Accepted','Preparing','Ready','Served','Completed','Cancelled']),
+        paymentMethod: z.enum(paymentMethods).optional() }).strict().parse(req.body);
+      const { db } = adminServices();
+      const ref = db.collection('orders').doc(id);
+      const result = await db.runTransaction(async tx => {
+        const order = (await tx.get(ref)).data();
+        if (!order) throw new ApiError(404, 'Order not found.');
+        const own = order.customerId === actor.uid;
+        if (actor.role !== 'customer' && !branchAccess(actor, order.branchId, ['owner','admin','kitchen','waiter','cashier']))
+          throw new ApiError(403, 'Branch access denied.');
+        if (!orderTransitionAllowed(actor.role, order.status, input.status, own))
+          throw new ApiError(403, 'Order status change not permitted.');
+        if (input.status === 'Cancelled' && order.paymentStatus !== 'pending') throw new ApiError(400, 'Paid orders require support.');
+        if (input.status === 'Completed' && order.paymentStatus !== 'paid' && !input.paymentMethod) throw new ApiError(400, 'Confirm counter payment.');
+        if (input.status !== 'Completed' && input.paymentMethod) throw new ApiError(403, 'Payment modification denied.');
+        const profileRef = db.collection('users').doc(order.customerId);
+        const shouldRefund = input.status === 'Cancelled' && Number(order.loyaltyRedeemed) > 0;
+        const shouldEarn = input.status === 'Completed' && order.paymentStatus === 'pending';
+        const profile = shouldRefund || shouldEarn ? (await tx.get(profileRef)).data() : undefined;
+        const now = new Date().toISOString();
+        const patch: Record<string, unknown> = { status: input.status, updatedAt: now };
+        if (shouldEarn) Object.assign(patch, { paymentStatus:'paid', paymentMethod: input.paymentMethod, paymentRef:'COUNTER-' + crypto.randomBytes(8).toString('hex') });
+        tx.update(ref, patch);
+        if (profile) {
+          const balance = Number.isSafeInteger(profile.loyaltyPoints) ? Math.max(0, profile.loyaltyPoints) : 0;
+          const adjustment = shouldRefund ? Number(order.loyaltyRedeemed) : Math.floor(Number(order.totalAmount) / 50);
+          if (Number.isSafeInteger(adjustment) && adjustment >= 0)
+            tx.update(profileRef, { loyaltyPoints: Math.min(1000000, balance + adjustment), updatedAt: now });
+        }
+        return { branchId: order.branchId, status: input.status };
       });
-      if (!sendRes.ok) {
-        otpChallenges.delete(email);
-        res.status(502).json({ error: 'Unable to send verification email right now.' });
-        return;
-      }
-      res.json({ ok: true, sent: true, expiresInSeconds: 300 });
-    } catch {
-      otpChallenges.delete(email);
-      res.status(502).json({ error: 'Email delivery service is temporarily unreachable.' });
+      broadcastToRoom('branch:' + result.branchId, { type: 'order:updated', payload: { orderId: id, status: result.status } });
+      res.json({ ok:true });
+    } catch (error) {
+      if (error instanceof z.ZodError) res.status(400).json({ error: 'Invalid status request.' });
+      else apiFailure(res, error);
     }
   });
 
-  app.post('/api/auth/otp/verify', rateLimit(15), (req, res) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    if (!email || !/^\d{6}$/.test(code)) {
-      res.status(400).json({ verified: false, error: 'Enter a valid email and 6-digit code.' });
-      return;
-    }
-    const result = verifyOtpChallenge(email, code);
-    if (!result.ok) {
-      const msgMap = {
-        missing: 'No active verification code found. Please request a new code.',
-        expired: 'Verification code has expired. Please request a new code.',
-        consumed: 'Verification code has already been used.',
-        locked: 'Too many invalid attempts. Please request a new code.',
-        invalid: 'Incorrect verification code.',
-      } as const;
-      res.status(400).json({ verified: false, error: msgMap[result.reason || 'invalid'] });
-      return;
-    }
-    res.json({ verified: true, email });
-  });
+  app.post(['/api/auth/otp/send','/api/auth/otp/verify'], (_req,res) =>
+    res.status(503).json({ configured:false, error:'Use Firebase email verification.' }));
 
   // Backwards-compatible verification guidance endpoint
   app.post('/api/otp/send', rateLimit(15), (req, res) => {
@@ -732,24 +791,27 @@ async function startServer() {
     res.json({
       openapi: '3.1.0',
       info: {
-        title: 'TRISPA CAFÃ‰ API',
+        title: 'TRISPA CAFÉ API',
         version: '1.0.0',
-        description: 'Smart multi-branch Indian cafÃ© management backend API with signed QR tokens, Razorpay server verification, Prometheus metrics, and WebSocket broadcasts.',
+        description: 'Authenticated cafe ordering and signed table QR API. Online payment is disabled.',
       },
       paths: {
         '/api/health': { get: { summary: 'System health and integration readiness check' } },
         '/api/metrics': { get: { summary: 'Prometheus text metrics endpoint' } },
         '/api/qr/sign': { post: { summary: 'Generate HMAC-SHA256 signed table QR code image and URL' } },
         '/api/qr/verify': { post: { summary: 'Verify signed table QR token' } },
-        '/api/orders/validate-total': { post: { summary: 'Server-side subtotal, discount, loyalty, and tax calculation' } },
-        '/api/payments/create-order': { post: { summary: 'Create Razorpay hosted checkout order (requires server keys)' } },
-        '/api/payments/verify': { post: { summary: 'Verify Razorpay HMAC-SHA256 payment signature' } },
-        '/api/payments/webhook': { post: { summary: 'Idempotent Razorpay signed webhook receiver' } },
+        '/api/orders': { post: { summary: 'Authenticated checkout; server-calculated totals' } },
+        '/api/orders/{id}/status': { patch: { summary: 'Authenticated role-scoped order update' } },
+        
+        
+        
         '/api/otp/send': { post: { summary: 'Authentication verification guidance endpoint (handled via Firebase Auth)' } },
-        '/api/events/broadcast': { post: { summary: 'Publish real-time event to subscribed WebSocket room' } },
+        
       },
     });
   });
+
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 
   // Serve Vite dev middleware in development or built dist/ in production
   const isProd = process.env.NODE_ENV === 'production';
@@ -770,14 +832,14 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`TRISPA CAFÃ‰ server running on http://0.0.0.0:${PORT}`);
+    console.log(`TRISPA CAFÉ server running on http://0.0.0.0:${PORT}`);
   });
 }
 
 // Avoid auto-starting listener when imported in automated unit tests
 if (process.env.TRISPA_TEST_MODE !== '1') {
   startServer().catch((err) => {
-    console.error('Failed to start TRISPA CAFÃ‰ server:', err);
+    console.error('Failed to start TRISPA CAFÉ server:', err);
     process.exit(1);
   });
 }

@@ -1,4 +1,4 @@
-﻿rules_version = '2';
+rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -40,23 +40,23 @@ service cloud.firestore {
     }
 
     function isOwner() {
-      return isBootstrapOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'owner');
+      return isBootstrapOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'owner');
     }
 
     function isBranchAdmin(branchId) {
-      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && staffData().branchId == branchId);
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && staffData().branchId == branchId);
     }
 
     function isAnyStaffForBranch(branchId) {
-      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().branchId == branchId);
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().branchId == branchId);
     }
 
     function isStaffRole(roleName) {
-      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == roleName);
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == roleName);
     }
 
     function isAnyActiveStaff() {
-      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true);
+      return isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower());
     }
 
     function isValidUserProfile(d) {
@@ -146,7 +146,11 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.active == true
         && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.email == request.auth.token.email.lower()
         && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.role == d.role
-        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.branchId == d.branchId;
+        && get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.branchId == d.branchId
+        && d.email == request.auth.token.email.lower()
+        && d.permissions == get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.permissions
+        && (!('claimedByUid' in get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data) || get(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.claimedByUid == request.auth.uid)
+        && getAfter(/databases/$(database)/documents/staffInvites/$(d.inviteId)).data.claimedByUid == request.auth.uid;
     }
 
     function isValidBranch(d) {
@@ -356,9 +360,9 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isOwner());
       allow list: if isOwner();
-      allow create: if isValidId(uid) && isSignedIn() && request.auth.uid == uid && isValidUserProfile(incoming()) && incoming().uid == uid;
+      allow create: if isValidId(uid) && isSignedIn() && request.auth.uid == uid && isValidUserProfile(incoming()) && incoming().uid == uid && incoming().loyaltyPoints == 0 && incoming().email.lower() == request.auth.token.email.lower();
       allow update: if isValidId(uid) && isSignedIn() && isValidUserProfile(incoming()) && incoming().uid == existing().uid && (
-        (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'preferredLanguage', 'deletionRequested', 'updatedAt', 'loyaltyPoints'])) ||
+        (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'preferredLanguage', 'deletionRequested', 'updatedAt'])) ||
         isOwner()
       );
       allow delete: if isValidId(uid) && isOwner();
@@ -366,12 +370,12 @@ service cloud.firestore {
 
     // RBAC staff role documents (owner, scoped branch admin, or verified invite claim ONLY)
     match /staffRoles/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && existing().branchId == staffData().branchId));
-      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && existing().branchId == staffData().branchId));
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
       allow create: if isValidId(uid) && isValidStaffRole(incoming()) && incoming().uid == uid && (
         isOwner() ||
         (isBranchAdmin(incoming().branchId) && incoming().role in ['kitchen', 'waiter', 'cashier']) ||
-        (request.auth.uid == uid && incoming().active == true && matchesActiveInvite(incoming()))
+        (isVerified() && request.auth.uid == uid && incoming().active == true && matchesActiveInvite(incoming()))
       );
       allow update: if isValidId(uid) && isValidStaffRole(incoming()) && incoming().uid == existing().uid && (
         isOwner() ||
@@ -389,7 +393,7 @@ service cloud.firestore {
       );
       allow list: if isSignedIn() && (
         isOwner() ||
-        (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId) ||
+        (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId) ||
         (isVerified() && resource.data.email == request.auth.token.email.lower())
       );
       allow create: if isValidId(inviteId) && isValidStaffInvite(incoming()) && (
@@ -399,7 +403,7 @@ service cloud.firestore {
       allow update: if isValidId(inviteId) && isValidStaffInvite(incoming()) && (
         isOwner() ||
         (isBranchAdmin(existing().branchId) && existing().role in ['kitchen', 'waiter', 'cashier'] && incoming().role in ['kitchen', 'waiter', 'cashier'] && incoming().branchId == existing().branchId) ||
-        (isVerified() && existing().email == request.auth.token.email.lower() && existing().active == true && incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt']) && incoming().claimedByUid == request.auth.uid)
+        (isVerified() && existing().email == request.auth.token.email.lower() && existing().active == true && incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt']) && incoming().claimedByUid == request.auth.uid && (!('claimedByUid' in existing()) || existing().claimedByUid == request.auth.uid))
       );
       allow delete: if isValidId(inviteId) && isOwner();
     }
@@ -407,7 +411,7 @@ service cloud.firestore {
     // Employee shift attendance logs (owner & branch admin isolated)
     match /attendance/{attendanceId} {
       allow get: if isValidId(attendanceId) && isBranchAdmin(existing().branchId);
-      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
       allow create: if isValidId(attendanceId) && isBranchAdmin(incoming().branchId) && isValidAttendance(incoming()) && incoming().recordedBy == request.auth.uid;
       allow update: if isValidId(attendanceId) && isBranchAdmin(existing().branchId) && isValidAttendance(incoming()) && incoming().branchId == existing().branchId;
       allow delete: if isValidId(attendanceId) && isOwner();
@@ -415,8 +419,8 @@ service cloud.firestore {
 
     // Immutable security & operations audit logs
     match /auditLogs/{logId} {
-      allow get: if isValidId(logId) && (isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && existing().branchId == staffData().branchId));
-      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow get: if isValidId(logId) && (isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && existing().branchId == staffData().branchId));
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
       allow create: if isValidId(logId) && isSignedIn() && isValidAuditLog(incoming()) && incoming().actorUid == request.auth.uid;
       allow update, delete: if false;
     }
@@ -460,10 +464,9 @@ service cloud.firestore {
       allow get: if isValidId(tableId);
       allow list: if true;
       allow create: if isValidId(tableId) && isBranchAdmin(incoming().branchId) && isValidTable(incoming());
-      allow update: if isValidId(tableId) && isValidTable(incoming()) && (
+      allow update: if isValidId(tableId) && isValidTable(incoming()) && incoming().branchId == existing().branchId && (
         isBranchAdmin(existing().branchId) ||
-        (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
-        (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && incoming().status in ['Occupied', 'Order Placed', 'Bill Requested'])
+        (isAnyStaffForBranch(existing().branchId) && (isStaffRole('waiter') || isStaffRole('cashier')) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
       );
       allow delete: if isValidId(tableId) && isBranchAdmin(existing().branchId);
     }
@@ -471,25 +474,16 @@ service cloud.firestore {
     // Orders (customer sees own; staff sees assigned branch; owner sees all)
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && isSignedIn() && (existing().customerId == request.auth.uid || isAnyStaffForBranch(existing().branchId));
-      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
-      allow create: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && (
-        (incoming().customerId == request.auth.uid && incoming().status in ['Order Placed', 'Pending Payment']) ||
-        isAnyStaffForBranch(incoming().branchId)
-      );
-      allow update: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && incoming().customerId == existing().customerId && incoming().branchId == existing().branchId && (
-        isOwner() ||
-        isBranchAdmin(existing().branchId) ||
-        (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'items', 'paymentStatus', 'paymentMethod', 'paymentRef', 'discountAmount', 'totalAmount', 'invoiceNumber', 'updatedAt'])) ||
-        (existing().customerId == request.auth.uid && existing().status == 'Order Placed' && incoming().status == 'Cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-      );
-      allow delete: if isValidId(orderId) && isOwner();
+      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && resource.data.branchId == staffData().branchId));
+      // All order and payment writes are handled by the authenticated backend.
+      allow create, update, delete: if false;
     }
 
     // Service requests (water, tissue, bill, assistance)
     match /serviceRequests/{requestId} {
       allow get: if isValidId(requestId) && isSignedIn() && (existing().createdBy == request.auth.uid || isAnyStaffForBranch(existing().branchId));
-      allow list: if isSignedIn() && (isOwner() || resource.data.createdBy == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
-      allow create: if isValidId(requestId) && isSignedIn() && isValidServiceRequest(incoming()) && incoming().createdBy == request.auth.uid;
+      allow list: if isSignedIn() && (isOwner() || resource.data.createdBy == request.auth.uid || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(requestId) && isVerified() && isValidServiceRequest(incoming()) && incoming().createdBy == request.auth.uid && incoming().status == 'open';
       allow update: if isValidId(requestId) && isValidServiceRequest(incoming()) && isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(requestId) && isOwner();
     }
@@ -497,16 +491,16 @@ service cloud.firestore {
     // Inventory ingredients (staff read; owner/admin write)
     match /ingredients/{ingredientId} {
       allow get: if isValidId(ingredientId) && isAnyStaffForBranch(existing().branchId);
-      allow list: if isSignedIn() && (isOwner() || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow list: if isSignedIn() && (isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && resource.data.branchId == staffData().branchId));
       allow create: if isValidId(ingredientId) && isBranchAdmin(incoming().branchId) && isValidIngredient(incoming());
-      allow update: if isValidId(ingredientId) && isValidIngredient(incoming()) && (isBranchAdmin(existing().branchId) || (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt'])));
+      allow update: if isValidId(ingredientId) && isValidIngredient(incoming()) && incoming().branchId == existing().branchId && (isBranchAdmin(existing().branchId) || (isAnyStaffForBranch(existing().branchId) && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt'])));
       allow delete: if isValidId(ingredientId) && isBranchAdmin(existing().branchId);
     }
 
     // Ingredient stock audit trail (branch isolated)
     match /stockMovements/{movementId} {
       allow get: if isValidId(movementId) && isAnyStaffForBranch(existing().branchId);
-      allow list: if isSignedIn() && (isOwner() || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
+      allow list: if isSignedIn() && (isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && resource.data.branchId == staffData().branchId));
       allow create: if isValidId(movementId) && isAnyStaffForBranch(incoming().branchId) && isValidStockMovement(incoming()) && incoming().recordedBy == request.auth.uid;
       allow update, delete: if isValidId(movementId) && isOwner();
     }
@@ -514,35 +508,35 @@ service cloud.firestore {
     // Expenses (owner and branch admin ONLY â€” never exposed to kitchen/waiter/customer)
     match /expenses/{expenseId} {
       allow get: if isValidId(expenseId) && isBranchAdmin(existing().branchId);
-      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role == 'admin' && resource.data.branchId == staffData().branchId);
       allow create: if isValidId(expenseId) && isBranchAdmin(incoming().branchId) && isValidExpense(incoming()) && incoming().recordedBy == request.auth.uid;
-      allow update: if isValidId(expenseId) && isBranchAdmin(existing().branchId) && isValidExpense(incoming());
+      allow update: if isValidId(expenseId) && isBranchAdmin(existing().branchId) && isValidExpense(incoming()) && incoming().branchId == existing().branchId;
       allow delete: if isValidId(expenseId) && isOwner();
     }
 
     // Customer feedback
     match /feedback/{feedbackId} {
-      allow get: if isValidId(feedbackId);
-      allow list: if true;
-      allow create: if isValidId(feedbackId) && isSignedIn() && isValidFeedback(incoming()) && incoming().customerId == request.auth.uid;
+      allow get: if isValidId(feedbackId) && (isOwner() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isOwner();
+      allow create: if isValidId(feedbackId) && isVerified() && isValidFeedback(incoming()) && incoming().customerId == request.auth.uid;
       allow update, delete: if isValidId(feedbackId) && isOwner();
     }
 
     // Cash registers (cashier, admin, owner only)
     match /cashRegisters/{registerId} {
       allow get: if isValidId(registerId) && (isBranchAdmin(existing().branchId) || (isStaffRole('cashier') && existing().branchId == staffData().branchId));
-      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().role in ['admin', 'cashier'] && resource.data.branchId == staffData().branchId);
-      allow create: if isValidId(registerId) && isAnyStaffForBranch(incoming().branchId) && isValidCashRegister(incoming()) && incoming().cashierUid == request.auth.uid;
-      allow update: if isValidId(registerId) && isValidCashRegister(incoming()) && (isBranchAdmin(existing().branchId) || existing().cashierUid == request.auth.uid);
+      allow list: if isOwner() || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && staffData().role in ['admin', 'cashier'] && resource.data.branchId == staffData().branchId);
+      allow create: if isValidId(registerId) && isAnyStaffForBranch(incoming().branchId) && (isStaffRole('cashier') || isStaffRole('admin')) && isValidCashRegister(incoming()) && incoming().cashierUid == request.auth.uid;
+      allow update: if isValidId(registerId) && isValidCashRegister(incoming()) && incoming().branchId == existing().branchId && incoming().cashierUid == existing().cashierUid && (isBranchAdmin(existing().branchId) || (isStaffRole('cashier') && isAnyStaffForBranch(existing().branchId) && existing().cashierUid == request.auth.uid));
       allow delete: if isValidId(registerId) && isOwner();
     }
 
     // Reservations
     match /reservations/{reservationId} {
       allow get: if isValidId(reservationId) && isSignedIn() && (existing().customerId == request.auth.uid || isAnyStaffForBranch(existing().branchId));
-      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (hasStaffDoc() && staffData().active == true && resource.data.branchId == staffData().branchId));
-      allow create: if isValidId(reservationId) && isSignedIn() && isValidReservation(incoming()) && incoming().customerId == request.auth.uid;
-      allow update: if isValidId(reservationId) && isValidReservation(incoming()) && (isBranchAdmin(existing().branchId) || (existing().customerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status'])));
+      allow list: if isSignedIn() && (isOwner() || resource.data.customerId == request.auth.uid || (isVerified() && hasStaffDoc() && staffData().active == true && staffData().email == request.auth.token.email.lower() && resource.data.branchId == staffData().branchId));
+      allow create: if isValidId(reservationId) && isVerified() && isValidReservation(incoming()) && incoming().customerId == request.auth.uid && incoming().status == 'pending';
+      allow update: if isValidId(reservationId) && isValidReservation(incoming()) && incoming().branchId == existing().branchId && incoming().customerId == existing().customerId && (isBranchAdmin(existing().branchId) || (isVerified() && existing().customerId == request.auth.uid && incoming().status == 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status'])));
       allow delete: if isValidId(reservationId) && isOwner();
     }
   }

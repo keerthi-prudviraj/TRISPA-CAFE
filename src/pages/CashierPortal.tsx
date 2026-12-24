@@ -105,11 +105,11 @@ export function CashierPortal() {
       updatedAt: now,
     };
     try {
-      await createOrder(order);
+      const created = await createOrder(order, Math.min(50, Math.max(0, discountPercent)));
       setTicket([]);
       setDiscountPercent(0);
       setTableNumber('');
-      pushToast(`Created paid order ${order.orderNumber} (₹${ticketTotal.toFixed(2)}).`, 'success');
+      pushToast(`Created paid order ${created.orderNumber} (₹${created.totalAmount.toFixed(2)}).`, 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'POS order failed.', 'error');
     }

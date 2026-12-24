@@ -11,7 +11,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { db, handleFirestoreError, OperationType, secureFetch } from './firebase.ts';
 import type {
   AttendanceRecord,
   AuditLogEntry,
@@ -41,16 +41,8 @@ import {
   INITIAL_TABLES,
 } from '../data/catalog.ts';
 
-export async function broadcastEvent(channel: string, type: string, payload: Record<string, unknown>) {
-  try {
-    await fetch('/api/events/broadcast', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel, type, payload }),
-    });
-  } catch {
-    // Non-fatal network notification failure; Firestore remains source of truth
-  }
+export async function broadcastEvent(_channel: string, _type: string, _payload: Record<string, unknown>) {
+  // Firestore listeners remain the source of truth; client-originated broadcasts are disabled.
 }
 
 export async function upsertUserProfile(profile: UserProfile): Promise<void> {
@@ -189,7 +181,7 @@ export async function claimMatchingStaffInvite(
     );
     const activeInvite = snap.docs
       .map((d) => d.data() as StaffInvite)
-      .find((inv) => inv.active);
+      .find((inv) => inv.active && (!inv.claimedByUid || inv.claimedByUid === uid));
     if (!activeInvite) return null;
 
     const now = new Date().toISOString();
@@ -433,43 +425,29 @@ export async function updateTableStatus(tableId: string, status: CafeTable['stat
   }
 }
 
-export async function createOrder(order: CafeOrder): Promise<void> {
-  try {
-    await setDoc(doc(db, 'orders', order.id), order);
-    if (order.tableId) {
-      await updateDoc(doc(db, 'tables', order.tableId), {
-        status: 'Order Placed',
-        updatedAt: new Date().toISOString(),
-      }).catch(() => {});
-    }
-    await broadcastEvent(`branch:${order.branchId}`, 'order:created', {
-      orderId: order.id,
-      orderNumber: order.orderNumber,
-      tableNumber: order.tableNumber,
-      status: order.status,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `orders/${order.id}`);
-  }
+export async function createOrder(order: CafeOrder, posDiscountPercent?: number): Promise<CafeOrder> {
+  const res = await secureFetch('/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      requestId: order.id, mode: posDiscountPercent === undefined ? 'customer' : 'pos',
+      branchId: order.branchId, orderType: order.orderType,
+      ...(order.orderType === 'dine_in' ? { tableId: order.tableId, tableNumber: order.tableNumber } : {}),
+      items: order.items.map(i => ({ productId: i.productId, qty: i.qty, variant: i.variant, instructions: i.instructions })),
+      notes: order.notes, couponCode: order.couponCode, loyaltyRedeemed: order.loyaltyRedeemed || 0,
+      posDiscountPercent: posDiscountPercent || 0, paymentMethod: order.paymentMethod,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Checkout failed.');
+  return data as CafeOrder;
 }
 
-export async function updateOrderStatus(
-  orderId: string,
-  branchId: string,
-  status: OrderStatus,
-  extra: Partial<CafeOrder> = {},
-): Promise<void> {
-  try {
-    const patch = {
-      status,
-      ...extra,
-      updatedAt: new Date().toISOString(),
-    };
-    await updateDoc(doc(db, 'orders', orderId), patch);
-    await broadcastEvent(`branch:${branchId}`, 'order:updated', { orderId, status });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `orders/${orderId}`);
-  }
+export async function updateOrderStatus(orderId: string, _branchId: string, status: OrderStatus, extra: Partial<CafeOrder> = {}): Promise<void> {
+  const res = await secureFetch('/api/orders/' + encodeURIComponent(orderId) + '/status', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, paymentMethod: extra.paymentMethod }),
+  });
+  if (!res.ok) throw new Error((await res.json()).error || 'Order update failed.');
 }
 
 export async function createServiceRequest(req: ServiceRequest): Promise<void> {

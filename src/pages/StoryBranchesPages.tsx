@@ -3,7 +3,7 @@ import { MapPin, Phone, Clock, Star } from 'lucide-react';
 import { useCafe } from '../context/CafeContext.tsx';
 import { HERO_IMAGE } from '../data/catalog.ts';
 import { SafeImage } from '../components/SystemUi.tsx';
-import { fetchFeedback, saveFeedback, saveReservation } from '../lib/firestoreService.ts';
+import { saveFeedback, saveReservation } from '../lib/firestoreService.ts';
 import type { FeedbackEntry } from '../types/cafe.ts';
 
 export function StoryPage() {
@@ -149,12 +149,8 @@ export function ContactPage() {
   const { selectedBranch, user, profile, signIn, pushToast } = useCafe();
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
-  const [reviews, setReviews] = useState<FeedbackEntry[]>([]);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    void fetchFeedback().then(setReviews);
-  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -176,7 +172,6 @@ export function ContactPage() {
         createdAt: new Date().toISOString(),
       };
       await saveFeedback(entry);
-      setReviews((prev) => [entry, ...prev]);
       setComment('');
       pushToast('Thank you for sharing your experience.', 'success');
     } catch (err) {
@@ -231,26 +226,7 @@ export function ContactPage() {
         </form>
       </div>
 
-      <div>
-        <h2 className="font-display text-2xl font-semibold text-[#16382D] mb-4">Recent Guest Notes</h2>
-        {reviews.length === 0 ? (
-          <div className="bg-white border border-[#30221B]/10 p-8 text-sm text-[#6A584E]">
-            No guest notes recorded yet. Be the first to share feedback from your visit.
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {reviews.map((r) => (
-              <div key={r.id} className="bg-white border border-[#30221B]/10 p-5">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-semibold text-[#16382D]">{r.customerName}</span>
-                  <span className="text-xs font-mono text-[#C69A55]">{r.rating} / 5</span>
-                </div>
-                <p className="text-sm text-[#6A584E]">{r.comment}</p>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      <p className="text-sm text-[#6A584E]">Feedback goes privately to café management.</p>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { secureFetch } from '../lib/firebase.ts';
 import { useEffect, useState } from 'react';
 import { Download, RotateCw, Database, Plus, Trash2, Pencil } from 'lucide-react';
 import { useCafe } from '../context/CafeContext.tsx';
@@ -165,7 +166,7 @@ export function AdminPortal() {
         await saveTable(target);
         await reloadCatalog();
       }
-      const res = await fetch('/api/qr/sign', {
+      const res = await secureFetch('/api/qr/sign', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

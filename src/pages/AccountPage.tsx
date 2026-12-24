@@ -5,7 +5,6 @@ import { LogOut, Printer, RotateCcw, ArrowLeft } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase.ts';
 import { useCafe } from '../context/CafeContext.tsx';
 import { updateOrderStatus, updateUserProfile } from '../lib/firestoreService.ts';
-import { useRealtimeSocket } from '../hooks/useRealtimeSocket.ts';
 import type { CafeOrder, OrderStatus } from '../types/cafe.ts';
 
 const TRACK_STEPS: OrderStatus[] = ['Order Placed', 'Accepted', 'Preparing', 'Ready', 'Served', 'Completed'];
@@ -400,7 +399,6 @@ export function OrderTrackingPage() {
   const [order, setOrder] = useState<CafeOrder | null>(null);
   const [loading, setLoading] = useState(true);
 
-  useRealtimeSocket(order ? `branch:${order.branchId}` : 'all');
 
   useEffect(() => {
     if (!orderId || !user) {

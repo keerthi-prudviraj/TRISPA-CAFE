@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { X, Minus, Plus, Trash2, AlertCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useCafe } from '../context/CafeContext.tsx';
-import { createOrder, updateUserProfile } from '../lib/firestoreService.ts';
+import { createOrder } from '../lib/firestoreService.ts';
 import type { CafeOrder, OrderItem, PaymentMethod } from '../types/cafe.ts';
 
 export function CartDrawer() {
@@ -33,12 +33,14 @@ export function CartDrawer() {
   const [redeemPoints, setRedeemPoints] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [notes, setNotes] = useState('');
+  const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!cartOpen) return null;
 
-  const effectiveTable = activeQrTable?.tableNumber || tableInput.trim();
+  const matchingQr = activeQrTable?.branchId === selectedBranch.id ? activeQrTable : null;
+  const effectiveTable = matchingQr?.tableNumber || tableInput.trim();
   const loyaltyMax = Math.min(profile?.loyaltyPoints || 0, Math.floor(cartSubtotal * 0.25));
   const safeRedeem = Math.max(0, Math.min(redeemPoints, loyaltyMax));
   const discountAmount = Math.min(cartSubtotal, (appliedCoupon?.discount || 0) + safeRedeem);
@@ -86,56 +88,12 @@ export function CartDrawer() {
 
     setSubmitting(true);
     try {
-      // Server-side monetary total verification
-      const calcRes = await fetch('/api/orders/validate-total', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          items: cart.map((c) => ({
-            productId: c.product.id,
-            unitPrice: Math.round(c.product.price * (c.product.discountPercent ? 1 - c.product.discountPercent / 100 : 1)),
-            qty: c.qty,
-            addonTotal: c.addons.reduce((a, b) => a + b.price, 0),
-          })),
-          taxRatePercent: taxRate,
-          discountAmount: appliedCoupon?.discount || 0,
-          loyaltyPointsRedeemed: safeRedeem,
-        }),
-      });
-      if (!calcRes.ok) throw new Error('Unable to verify order total on server.');
-      const verifiedTotals = (await calcRes.json()) as {
-        subtotal: number;
-        discountAmount: number;
-        taxAmount: number;
-        totalAmount: number;
-      };
-
-      // If Razorpay selected, check real gateway configuration — never fake payment success
-      let paymentRef = '';
-      if (paymentMethod === 'razorpay') {
-        const payRes = await fetch('/api/payments/create-order', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            amountInRupees: verifiedTotals.totalAmount,
-            receipt: `TRISPA-${Date.now().toString().slice(-8)}`,
-          }),
-        });
-        const payData = await payRes.json();
-        if (!payRes.ok) {
-          setErrorMsg(
-            payData.error ||
-              'Online Razorpay checkout requires server API credentials. Choose Cash at Counter to send your order now.',
-          );
-          setSubmitting(false);
-          return;
-        }
-        paymentRef = payData.order?.id || '';
-      }
-
       const now = new Date().toISOString();
       const shortCode = `${Date.now().toString().slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
-      const id = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const fingerprint = JSON.stringify({ uid:user.uid, branch: selectedBranch.id, orderType, effectiveTable, items:cart.map(c => [c.product.id,c.qty,c.variant?.label,c.instructions]), coupon:appliedCoupon?.code, safeRedeem, notes, paymentMethod });
+      if (pendingRequest.current?.fingerprint !== fingerprint)
+        pendingRequest.current = { fingerprint, id: crypto.randomUUID() };
+      const id = pendingRequest.current.id;
       const orderItems: OrderItem[] = cart.map((c) => ({
         productId: c.product.id,
         name: c.product.name,
@@ -154,19 +112,18 @@ export function CartDrawer() {
         orderNumber: `TC-${shortCode}`,
         invoiceNumber: `INV-${new Date().getFullYear()}-${shortCode}`,
         branchId: selectedBranch.id,
-        ...(activeQrTable?.tableId ? { tableId: activeQrTable.tableId } : {}),
+        ...(orderType === 'dine_in' && matchingQr?.tableId ? { tableId: matchingQr.tableId } : {}),
         ...(orderType === 'dine_in' && effectiveTable ? { tableNumber: effectiveTable } : {}),
         orderType,
         customerId: user.uid,
         customerName: profile?.fullName || user.displayName || 'Guest',
-        status: paymentMethod === 'razorpay' ? 'Pending Payment' : 'Order Placed',
+        status: 'Order Placed',
         paymentMethod,
         paymentStatus: 'pending',
-        ...(paymentRef ? { paymentRef } : {}),
-        subtotal: verifiedTotals.subtotal,
-        discountAmount: verifiedTotals.discountAmount,
-        taxAmount: verifiedTotals.taxAmount,
-        totalAmount: verifiedTotals.totalAmount,
+        subtotal: cartSubtotal,
+        discountAmount: discountAmount,
+        taxAmount: taxAmount,
+        totalAmount: totalAmount,
         ...(appliedCoupon ? { couponCode: appliedCoupon.code } : {}),
         loyaltyRedeemed: safeRedeem,
         ...(notes.trim() ? { notes: notes.trim() } : {}),
@@ -176,23 +133,17 @@ export function CartDrawer() {
         updatedAt: now,
       };
 
-      await createOrder(newOrder);
+      const created = await createOrder(newOrder);
+      await refreshProfile().catch(() => {});
 
-      // Update loyalty balance (earn 1 pt per ₹50 spent minus redeemed)
-      if (profile) {
-        const earned = Math.floor(verifiedTotals.totalAmount / 50);
-        const nextPts = Math.max(0, profile.loyaltyPoints - safeRedeem + earned);
-        await updateUserProfile(user.uid, { loyaltyPoints: nextPts }).catch(() => {});
-        await refreshProfile();
-      }
-
+      pendingRequest.current = null;
       clearCart();
       setAppliedCoupon(null);
       setRedeemPoints(0);
       setNotes('');
       setCartOpen(false);
-      pushToast(`Order ${newOrder.orderNumber} sent to the kitchen.`, 'success');
-      navigate(`/track/${newOrder.id}`);
+      pushToast(`Order ${created.orderNumber} sent to the kitchen.`, 'success');
+      navigate(`/track/${created.id}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to place order right now.');
     } finally {
@@ -407,14 +358,14 @@ export function CartDrawer() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPaymentMethod('razorpay')}
+                      disabled
                       className={`py-2 px-3 text-xs font-medium border text-left cursor-pointer ${
                         paymentMethod === 'razorpay'
                           ? 'bg-[#16382D] text-white border-[#16382D]'
                           : 'bg-white text-[#30221B] border-[#30221B]/20'
                       }`}
                     >
-                      Online (Razorpay)
+                      Online (unavailable)
                     </button>
                   </div>
                 </div>

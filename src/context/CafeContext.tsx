@@ -189,7 +189,7 @@ export function CafeProvider({ children }: { children: React.ReactNode }) {
           uid: firebaseUser.uid,
           fullName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'TRISPA Guest',
           email: firebaseUser.email || '',
-          loyaltyPoints: 50,
+          loyaltyPoints: 0,
           preferredLanguage: 'en',
           acceptedTermsAt: now,
           deletionRequested: false,
